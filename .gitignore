@@ -4,3 +4,10 @@ deps
 whl
 constraints.txt
 dev
+build/
+bin/
+dist/
+.venv*/
+*.pyc
+tests/
+.DS_Store

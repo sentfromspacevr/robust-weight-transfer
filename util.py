@@ -18,8 +18,8 @@
 # Attribution: Developed by sentfromspacevr (https://github.com/sentfromspacevr)
 
 import numpy as np
-import scipy as sp
 import bpy
+from . import blender_adapter
 
 
 def get_obj_arrs_world(object: bpy.types.Object):
@@ -27,13 +27,12 @@ def get_obj_arrs_world(object: bpy.types.Object):
     mesh.calc_loop_triangles()
 
     vertices = np.empty((len(mesh.vertices), 3), dtype=np.float32)
-    indices = np.empty((len(mesh.loop_triangles), 3), dtype=np.int64)
+    indices = np.empty((len(mesh.loop_triangles), 3), dtype=np.int32)
     normals = np.empty((len(mesh.vertices), 3), dtype=np.float32)
 
     mesh.vertices.foreach_get("co", vertices.reshape(-1))
     mesh.loop_triangles.foreach_get("vertices", indices.reshape(-1))
-    # mesh.vertex_normals.foreach_get('vector', normals.reshape(-1))
-    mesh.vertices.foreach_get('normal', normals.reshape(-1))
+    blender_adapter.vertex_normals(mesh, normals)
     
     world_matrix = np.array(object.matrix_world)
     ones = np.ones((vertices.shape[0], 1))
@@ -80,26 +79,16 @@ def get_groups_arr(obj: bpy.types.Object, include_groups: list[bool]=None):
 
 
 def draw_debug_vertex_colors(obj, matched):
-    mesh: bpy.types.Mesh = obj.data
-    if not isinstance(mesh, bpy.types.Mesh): return
+    if not isinstance(obj.data, bpy.types.Mesh):
+        return False
+    return blender_adapter.draw_matched(obj.data, matched)
 
-    if "RBT Matched" in mesh.vertex_colors:
-        color_layer = mesh.vertex_colors["RBT Matched"]
-    else:
-        color_layer = mesh.vertex_colors.new(name="RBT Matched")
-    if not color_layer: return False
-    color_layer.active = True
-    loop_ind = np.zeros(len(mesh.loops), dtype=np.int64)
-    mesh.loops.foreach_get('vertex_index', loop_ind)
-    loop_matched = matched[loop_ind]
-    color_data = np.ones((len(mesh.loops), 4), dtype=np.float32)
-    color_data[~loop_matched] = [234/255, 0, 255/255, 1.0]
-    color_layer.data.foreach_set("color", color_data.reshape(-1))
-    mesh.update()
-    mesh.vertex_colors.active = color_layer
-    return True
-    
-    
+
+def get_target_arrs_world(original, evaluated):
+    blender_adapter.validate_vertex_mapping(original, evaluated)
+    return get_obj_arrs_world(evaluated)
+
+
 TOPOLOGY_MODS = {
     'ARRAY',
     'BEVEL',
@@ -148,30 +137,20 @@ def is_vertex_group_deform_bone(obj, group_name):
     return False
 
 
-def get_mesh_adjacency_matrix_sparse(mesh: bpy.types.Mesh, include_self=False):
-    edge_data = np.empty((len(mesh.edges), 2), dtype=int)
-    mesh.edges.foreach_get("vertices", edge_data.reshape(-1))
-    num_verts = len(mesh.vertices)
-    rows = np.hstack([edge_data[:, 0], edge_data[:, 1]])
-    cols = np.hstack([edge_data[:, 1], edge_data[:, 0]])
-    data = np.ones(len(rows), dtype=int)  # Corresponding data entries for the CSR matrix
+def target_only_deform_groups(obj, protected_names):
+    deform_names = set()
+    for modifier in obj.modifiers:
+        if modifier.type == 'ARMATURE' and modifier.object and modifier.use_vertex_groups:
+            deform_names.update(bone.name for bone in modifier.object.data.bones if bone.use_deform)
+            protected_names = protected_names | {modifier.vertex_group}
+    return [group for group in obj.vertex_groups
+            if group.name in deform_names and group.name not in protected_names and not group.lock_weight]
 
-    # Create a symmetric adjacency matrix (since each edge is undirected)
-    adjacency_matrix = sp.sparse.csr_array((data, (rows, cols)), shape=(num_verts, num_verts))
-    if include_self:
-        adjacency_matrix.setdiag(1)
-    return adjacency_matrix
-    
-    
-def get_mesh_adjacency_list(mesh: bpy.types.Mesh):
-    edge_data = np.empty((len(mesh.edges), 2), dtype=int)
-    mesh.edges.foreach_get("vertices", edge_data.reshape(-1))
-    num_verts = len(mesh.vertices)
-    adj_list = [[] for _ in range(num_verts)]
-    for edge in edge_data:
-        adj_list[edge[0]].append(edge[1])
-        adj_list[edge[1]].append(edge[0])
-    return adj_list
+
+def get_mesh_edges(mesh: bpy.types.Mesh):
+    edges = np.empty((len(mesh.edges), 2), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", edges.reshape(-1))
+    return edges
 
 
 def write_weights(obj, weights, names, threshold=0):
@@ -188,7 +167,7 @@ def write_weights(obj, weights, names, threshold=0):
             
         for j, wv in enumerate(w):
             if wv >= threshold:
-                group.add([j], wv, 'REPLACE')
+                group.add([int(j)], float(wv), 'REPLACE')
         if not created:
             ind = np.where(w < threshold)[0].tolist()
             group.remove(ind)

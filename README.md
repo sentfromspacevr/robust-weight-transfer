@@ -8,25 +8,10 @@ Weight transfer code is based on https://github.com/rin-23/RobustSkinWeightsTran
 
 You can find a tutorial on the Jinxxy page of the addon https://jinxxy.com/SentFromSpaceVR/robust-weight-transfer
 
-## Development
+## Building
 
-### Installing Dependencies
-
-#### Option 1
-When using the same Python version that Blender uses, you can install the dependencies with:
-```
-pip install --no-deps --target deps -r requirements.txt
-```
-#### Option 2
-With this `pip` command you can control which platform and for which Python version wheels should be downloaded:
-```
-pip download --platform win_amd64 --python-version 310 --only-binary=:all: --no-deps -d whl -r requirements.txt
-```
-The dependency wheels get downloaded into the `whl` directory. From here you can unzip the content of the wheels into the `deps` directory
-
-### VS Code Blender Extension
-
-I recommend using https://github.com/JacquesLucke/blender_vscode during development.
+`uv run  --with ziglang -- bash tools/build_release.sh`
+`uv run tools/package.py --version 1.2.0`
 
 ## Academic Work
 

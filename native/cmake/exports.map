@@ -1,0 +1,1 @@
+RWT_2 { global: rwt_abi_version; rwt_match; rwt_inpaint; rwt_diagnose; rwt_smooth; rwt_limit_mask; local: *; };

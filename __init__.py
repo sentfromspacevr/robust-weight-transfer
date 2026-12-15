@@ -20,51 +20,70 @@
 bl_info = {
     "name": "Robust Weight Transfer",
     "author": "sentfromspacevr",
-    "version": (1, 1, 9),
-    "blender": (3, 1, 0),
+    "version": (1, 2, 0),
+    "blender": (2, 93, 0),
     "doc_url": "https://jinxxy.com/SentFromSpaceVR/robust-weight-transfer",
     "location": "View3D > Sidebar > SENT Tab",
     "category": "Object",
 }
 
-import sys
 import os
-import sysconfig
-import site
-
+import functools
 import bpy
 import bmesh
 import numpy as np
 import webbrowser
 import math
-import importlib
-import subprocess
 import bpy.utils.previews
 
-libs_path = os.path.join(os.path.dirname(__file__), 'deps')
-scheme = sysconfig.get_preferred_scheme("user")
-user_site = sysconfig.get_paths(scheme, vars={"userbase": libs_path})["purelib"]
-site.addsitedir(user_site)
+from . import weighttransfer, util
+from .native_backend import NativeCallError
+from .weighttransfer import (find_matches_closest_surface, inpaint, limit_mask,
+                             smooth_weights, diagnose_inpainting, NativeError)
 
-DEPENDENCIES = ["robust_laplacian", "igl", "scipy"]
-missing_deps = []
-for module in DEPENDENCIES:
+
+SELECT_REJECTED_PARTS_LABEL = "Select Rejected Loose Parts"
+
+
+def inpainting_error_message(error, object_name, *, standalone=False, selecting=False):
+    name = f'‘{object_name}’'
+    if isinstance(error, NativeCallError):
+        if error.detail.startswith('Unanchored inpainting region has no matched vertices'):
+            if standalone:
+                return f'The inpaint mask covers an entire part of {name}.'
+            return (f'Failed weight inpainting on {object_name}: This usually happens on loose parts, '
+                    'where vertices are not finding a match on the source mesh. '
+                    f'Use {SELECT_REJECTED_PARTS_LABEL} to solve the issue.')
+        if error.detail == 'Point-cloud Laplacian requires at least 31 vertices (30 neighbors)':
+            return f'{name} needs at least 31 vertices to fill in weights in Point mode. Try Surface mode.'
+        if error.detail == 'Mesh Laplacian requires triangles':
+            return f'{name} has no faces. Try Point mode.'
+    if selecting:
+        return f'Couldn’t select areas with no matches on {name}.'
+    return f'Couldn’t fill in weights on {name}.'
+
+
+def inpaint_object(obj, verts, triangles, weights, matched, point_mode, *, standalone=False):
     try:
-        importlib.import_module(module)
-    except ImportError:
-        if module == "igl":
-            missing_deps.append("libigl==2.5.1")
-        else:
-            missing_deps.append(module)
+        return inpaint(verts, triangles, weights, matched, point_mode)
+    except (NativeError, ValueError) as exc:
+        raise ValueError(inpainting_error_message(exc, obj.name, standalone=standalone)) from exc
 
-installed_deps = False
 
-print(missing_deps)
-
-if not missing_deps:
-    import igl
-    from .weighttransfer import find_matches_closest_surface, inpaint, limit_mask, smooth_weigths
-    from . import util
+def numerical_operator(fn):
+    @functools.wraps(fn)
+    def execute(self, context):
+        was_edit = context.mode == 'EDIT_MESH'
+        try:
+            if not weighttransfer.available():
+                raise NativeError(weighttransfer.load_error)
+            return fn(self, context)
+        except (NativeError, ValueError) as exc:
+            if was_edit and context.mode != 'EDIT_MESH':
+                bpy.ops.object.mode_set(mode='EDIT')
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+    return execute
 
 
 class RobustWeightTransfer(bpy.types.Operator):
@@ -75,6 +94,7 @@ class RobustWeightTransfer(bpy.types.Operator):
     
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
+        if not weighttransfer.available(): return False
         if context.mode != 'OBJECT' and context.mode != 'PAINT_WEIGHT': return False
         
         scene_settings: SceneSettingsGroup = context.scene.robust_weight_transfer_settings
@@ -106,12 +126,16 @@ class RobustWeightTransfer(bpy.types.Operator):
         return True
 
 
+    @numerical_operator
     def execute(self, context: bpy.types.Context):
         scene_settings: SceneSettingsGroup = context.scene.robust_weight_transfer_settings
         
         source_obj: bpy.types.Object = scene_settings.source_object
         if source_obj.type != 'MESH':
             self.report({'ERROR'}, f'Source object {source_obj.name} is not a mesh')
+            return {'CANCELLED'}
+        if not source_obj.vertex_groups:
+            self.report({'ERROR'}, f'The source mesh ‘{source_obj.name}’ has no vertex groups to copy weights from.')
             return {'CANCELLED'}
     
         if scene_settings.apply_to_selected:
@@ -126,12 +150,18 @@ class RobustWeightTransfer(bpy.types.Operator):
         weights_all = [] # (num_objs, (num_vertices, num_weights))
         source_verts, source_triangles, source_normals = util.get_obj_arrs_world(source_obj)
         deform_only = scene_settings.group_selection == 'DEFORM_POSE_BONES'
-        is_deform = [util.is_vertex_group_deform_bone(source_obj, g.name) for g in source_obj.vertex_groups]
+        source_vertex_groups = source_obj.vertex_groups
+        source_group_names = {group.name for group in source_vertex_groups}
+        is_deform = [util.is_vertex_group_deform_bone(source_obj, g.name) for g in source_vertex_groups]
         source_weights = util.get_groups_arr(source_obj, is_deform if deform_only else None) # (num_verts, )
         for obj in target_objs:
             object_settings: ObjectSettingsGroup = obj.robust_weight_transfer_settings
-            verts, triangles, normals = util.get_obj_arrs_world(obj.evaluated_get(depsgraph) if scene_settings.use_deformed_target else obj)
-            matched_verts, weights = find_matches_closest_surface(source_verts, source_triangles, source_normals, verts, normals, source_weights, scene_settings.max_distance**2, math.degrees(scene_settings.max_normal_angle_difference), scene_settings.flip_vertex_normal)
+            verts, triangles, normals = util.get_target_arrs_world(obj, obj.evaluated_get(depsgraph) if scene_settings.use_deformed_target else obj)
+            angle = min(180.0, math.degrees(scene_settings.max_normal_angle_difference))
+            matched_verts, weights = find_matches_closest_surface(
+                source_verts, source_triangles, source_normals, verts, normals,
+                source_weights, scene_settings.max_distance**2, angle,
+                scene_settings.flip_vertex_normal)
             if not scene_settings.apply_to_selected:
                 if util.is_group_valid(obj.vertex_groups, object_settings.inpaint_group):
                     inpaint_mask = util.get_group_arr(obj, object_settings.inpaint_group)
@@ -148,38 +178,33 @@ class RobustWeightTransfer(bpy.types.Operator):
                     return {'CANCELLED'}
 
                 
-            result, weights = inpaint(verts, triangles, weights, matched_verts, scene_settings.inpaint_mode == 'POINT')
-            if not result:
-                self.report({'ERROR'}, f'Failed weight inpainting on {obj.name}: This usually happens on loose parts, where vertices are not finding a match on the source mesh. Use Select Rejected Loose Parts to solve the issue.')
-                return {'CANCELLED'}
+            weights = inpaint_object(obj, verts, triangles, weights, matched_verts,
+                                     scene_settings.inpaint_mode == 'POINT')
             
-            adj_mat = util.get_mesh_adjacency_matrix_sparse(obj.data, include_self=True)
+            edges = util.get_mesh_edges(obj.data)
             if scene_settings.smoothing_enable:
-                adj_list = util.get_mesh_adjacency_list(obj.data)
-                weights = smooth_weigths(verts, weights, matched_verts, adj_mat, adj_list, scene_settings.smoothing_repeat, scene_settings.smoothing_factor, scene_settings.max_distance)
+                weights = smooth_weights(verts, weights, matched_verts, edges, scene_settings.smoothing_repeat, scene_settings.smoothing_factor, scene_settings.max_distance)
             
             if scene_settings.enforce_four_bone_limit:
                 weights[weights <= 0.0001] = 0
-                mask = limit_mask(weights, adj_mat, limit_num=scene_settings.num_limit_groups)
+                mask = limit_mask(weights, edges, limit_num=scene_settings.num_limit_groups)
                 weights = (1 - mask) * weights
                 weights[weights <= 0.0001] = 0
             
             weights_all.append(weights)
         for obj, weights in zip(target_objs, weights_all):
-            source_vertex_groups = source_obj.vertex_groups
+            object_settings = obj.robust_weight_transfer_settings
             weight_counts = np.count_nonzero(weights, axis=0)
             for group, w_count in zip(source_vertex_groups, weight_counts):
                 if w_count > 0:
                     if group.name not in obj.vertex_groups:
                         obj.vertex_groups.new(name=group.name)
             
-            is_deform = [util.is_vertex_group_deform_bone(source_obj, g.name) for g in source_vertex_groups]
-            
-            use_mask = not scene_settings.apply_to_selected and util.is_group_valid(obj.vertex_groups, object_settings.vertex_group)
-            if use_mask:
-                mask = util.get_group_arr(obj, object_settings.vertex_group)
+            transfer_mask = None
+            if not scene_settings.apply_to_selected and util.is_group_valid(obj.vertex_groups, object_settings.vertex_group):
+                transfer_mask = util.get_group_arr(obj, object_settings.vertex_group)
                 if object_settings.vertex_group_invert:
-                    mask = 1 - mask
+                    transfer_mask = 1 - transfer_mask
                 current_weights = {group.name: w  for group, w in zip(obj.vertex_groups, util.get_groups_arr(obj).T)}
                 
             for i, w in enumerate(weights.T):
@@ -194,16 +219,31 @@ class RobustWeightTransfer(bpy.types.Operator):
                 if deform_only and not is_deform[i]:
                     continue
                 
-                if use_mask:
-                    group_name = source_obj.vertex_groups[i].name
-                    current_weight = current_weights[group_name]
-                    w = (1 - mask) * current_weight + mask * w
+                if transfer_mask is not None:
+                    current_weight = current_weights[source_group.name]
+                    w = (1 - transfer_mask) * current_weight + transfer_mask * w
                     
                 for j, wv in enumerate(w):
                     if wv >= 0.00001:
-                        target_group.add([j], wv, 'REPLACE')
+                        target_group.add([int(j)], float(wv), 'REPLACE')
                 ind = np.where(w < 0.00001)[0].tolist()
-                target_group.remove(ind)   
+                target_group.remove(ind)
+
+            protected_names = source_group_names | {object_settings.vertex_group, object_settings.inpaint_group}
+            target_only_groups = util.target_only_deform_groups(obj, protected_names)
+            if target_only_groups and transfer_mask is None:
+                all_indices = list(range(len(obj.data.vertices)))
+                for group in target_only_groups:
+                    group.remove(all_indices)
+            elif target_only_groups:
+                affected = np.flatnonzero(transfer_mask)
+                keep_fraction = 1 - transfer_mask[affected]
+                for group in target_only_groups:
+                    remaining = current_weights[group.name][affected] * keep_fraction
+                    keep = remaining >= 0.00001
+                    for j, weight in zip(affected[keep], remaining[keep]):
+                        group.add([int(j)], float(weight), 'REPLACE')
+                    group.remove(affected[~keep].tolist())
         
         if scene_settings.draw_matched:
             if isinstance(context.space_data, bpy.types.SpaceView3D):
@@ -218,14 +258,15 @@ class RobustWeightTransfer(bpy.types.Operator):
     
 
 class SelectNonMatched(bpy.types.Operator):
-    """Select Rejected Loose Parts"""
+    """Select unanchored regions of the active inpainting graph."""
     bl_idname = "object.select_non_matched"
-    bl_label = "Select Rejected Loose Parts"
-    bl_description = "Select vertices in Edit Mode, that make Weight Inpainting fail"
+    bl_label = SELECT_REJECTED_PARTS_LABEL
+    bl_description = "Select regions of the active inpainting graph with no matched vertices; unanchored regions do not necessarily cause solver failure"
     bl_options = {'REGISTER', 'UNDO'}
     
     @classmethod
     def poll(cls, context):
+        if not weighttransfer.available(): return False
         scene_settings: SceneSettingsGroup = context.scene.robust_weight_transfer_settings
         if context.mode != 'EDIT_MESH': return False
         if not context.active_object: return False
@@ -234,6 +275,7 @@ class SelectNonMatched(bpy.types.Operator):
         if scene_settings.use_deformed_target and util.has_modifier(context.active_object, *util.TOPOLOGY_MODS): return False
         return True
 
+    @numerical_operator
     def execute(self, context):
         bpy.ops.object.mode_set(mode='OBJECT')     
         scene_settings: SceneSettingsGroup = context.scene.robust_weight_transfer_settings
@@ -245,13 +287,13 @@ class SelectNonMatched(bpy.types.Operator):
         
         source_verts, source_triangles, source_normals = util.get_obj_arrs_world(source_obj)
         
-        deform_only = scene_settings.group_selection == 'DEFORM_POSE_BONES'
-        is_deform = [util.is_vertex_group_deform_bone(source_obj, g.name) for g in source_obj.vertex_groups]
-        source_weights = util.get_groups_arr(source_obj, is_deform if deform_only else None)
         
         obj = context.active_object
-        verts, triangles, normals = util.get_obj_arrs_world(obj.evaluated_get(depsgraph) if scene_settings.use_deformed_target else obj)
-        matched_verts, weights = find_matches_closest_surface(source_verts, source_triangles, source_normals, verts, normals, source_weights, scene_settings.max_distance**2, math.degrees(scene_settings.max_normal_angle_difference), scene_settings.flip_vertex_normal)
+        verts, triangles, normals = util.get_target_arrs_world(obj, obj.evaluated_get(depsgraph) if scene_settings.use_deformed_target else obj)
+        angle = min(180.0, math.degrees(scene_settings.max_normal_angle_difference))
+        matched_verts, _ = find_matches_closest_surface(
+            source_verts, source_triangles, source_normals, verts, normals,
+            None, scene_settings.max_distance**2, angle, scene_settings.flip_vertex_normal)
         
         if not scene_settings.apply_to_selected:
             object_settings: ObjectSettingsGroup = obj.robust_weight_transfer_settings
@@ -263,25 +305,21 @@ class SelectNonMatched(bpy.types.Operator):
                     inpaint_mask_bin = ~inpaint_mask_bin
                 matched_verts = np.logical_and(matched_verts, ~inpaint_mask_bin)
         
-        # get loose part meshes
-        num_conn, conn, num_vertices = igl.connected_components(igl.adjacency_matrix(triangles))
-        conns = [np.where(conn == i)[0] for i in range(num_conn)]
-        matched_per_submesh = [np.count_nonzero(matched_verts[c]) for c in conns]
-        zero_matched_submeshes = [i for i, m in enumerate(matched_per_submesh) if m == 0]
-        
-        selects = np.zeros(verts.shape[0], dtype=bool)
-        for i in zero_matched_submeshes:
-            selects[conns[i]] = True
-        
+        try:
+            labels, selects = diagnose_inpainting(verts, triangles, matched_verts,
+                                                  scene_settings.inpaint_mode == 'POINT')
+        except (NativeError, ValueError) as exc:
+            raise ValueError(inpainting_error_message(exc, obj.name, selecting=True)) from exc
+
         bpy.ops.object.mode_set(mode='EDIT')
         mesh = bmesh.from_edit_mesh(obj.data)
         mesh.verts.ensure_lookup_table()
         for i, x in enumerate(selects):
-            mesh.verts[i].select_set(x)
+            mesh.verts[i].select_set(bool(x))
         mesh.select_flush(True)
         mesh.select_flush(False)
         bmesh.update_edit_mesh(obj.data, destructive=False)
-        self.report({'INFO'}, f'Selected {np.count_nonzero(selects)} out of {selects.shape[0]} vertices.')
+        self.report({'INFO'}, f'Selected {int(np.count_nonzero(selects))} vertices in {int(len(np.unique(labels[selects])))} unanchored inpainting regions. These do not necessarily imply solver failure.')
 
         return {'FINISHED'}
     
@@ -294,31 +332,32 @@ class Inpaint(bpy.types.Operator):
     
     @classmethod
     def poll(cls, context):
+        if not weighttransfer.available(): return False
         scene_settings: SceneSettingsGroup = context.scene.robust_weight_transfer_settings
-        object_settings: ObjectSettingsGroup = context.active_object.robust_weight_transfer_settings
-        
         if not context.active_object: return False
+        object_settings: ObjectSettingsGroup = context.active_object.robust_weight_transfer_settings
         if len(object_settings.inpaint_group) == 0 or object_settings.inpaint_group not in context.active_object.vertex_groups: return False
         
         if scene_settings.use_deformed_target and util.has_modifier(context.active_object, *util.TOPOLOGY_MODS): return False
         return True
 
+    @numerical_operator
     def execute(self, context):
         scene_settings: SceneSettingsGroup = context.scene.robust_weight_transfer_settings
         obj = context.active_object
         object_settings: ObjectSettingsGroup = obj.robust_weight_transfer_settings
         
         depsgraph = context.evaluated_depsgraph_get()
-        verts, triangles, normals = util.get_obj_arrs_world(obj.evaluated_get(depsgraph) if scene_settings.use_deformed_target else obj)
+        verts, triangles, normals = util.get_target_arrs_world(obj, obj.evaluated_get(depsgraph) if scene_settings.use_deformed_target else obj)
         is_deform = [util.is_vertex_group_deform_bone(obj, g.name) for g in obj.vertex_groups]
         weights = util.get_groups_arr(obj, is_deform)
 
         inpaint_mask = util.get_group_arr(obj, object_settings.inpaint_group)
         inpaint_mask_bin = inpaint_mask > object_settings.inpaint_threshold
-        result, weights = inpaint(verts, triangles, weights, ~inpaint_mask_bin, scene_settings.inpaint_mode == 'POINT')
-        if not result:
-            self.report({'ERROR'}, f'Failed weight inpainting on {obj.name}: This usually happens on loose parts, where vertices are not finding a match on the source mesh. Use Select Rejected Loose Parts to solve the issue.')
-            return {'CANCELLED'}
+        if object_settings.inpaint_group_invert:
+            inpaint_mask_bin = ~inpaint_mask_bin
+        weights = inpaint_object(obj, verts, triangles, weights, ~inpaint_mask_bin,
+                                 scene_settings.inpaint_mode == 'POINT', standalone=True)
 
         for i, w in enumerate(weights.T):
             group = obj.vertex_groups[i]
@@ -331,7 +370,7 @@ class Inpaint(bpy.types.Operator):
 
             for j, wv in enumerate(w):
                 if wv >= 0.00001:
-                    group.add([j], wv, 'REPLACE')
+                    group.add([int(j)], float(wv), 'REPLACE')
         
             ind = np.where(w < 0.00001)[0].tolist()
             group.remove(ind)  
@@ -409,11 +448,6 @@ class SceneSettingsGroup(bpy.types.PropertyGroup):
             ('DEFORM_POSE_BONES', 'Deform Pose Bones', 'Only transfer deform pose bones, used by the Armature')
         ],
         default='DEFORM_POSE_BONES')
-    dilation_repeat: bpy.props.IntProperty(
-        name='Dilation repeat',
-        description='Amount of iterations used to smooth the weight remove mask, that is used to limit the bone influence per vertex to 4',
-        default=4,
-        min=0)
     inpaint_mode: bpy.props.EnumProperty(
         name='Mode',
         description='Choose the Inpaint Mode',
@@ -450,19 +484,13 @@ class RobustWeightTransferPanel(bpy.types.Panel):
     def draw(self, context): 
         layout = self.layout
 
-        if missing_deps:
+        if not weighttransfer.available():
             box = layout.box()
-            col = box.column()
-            global installed_deps
-            if installed_deps:
-                col.label(text="Dependencies installed!", icon='INFO')
-                col.label(text="Restart Blender!", icon='ERROR')
-                installed_deps = True
-                return
-            
-            col.label(text="Blender will be unreactive while installing")
-            col.operator("wm.install_rwt_dependencies", icon='IMPORT')
-            col.label(text="This might take a few minutes", icon='INFO')
+            box.label(text="Native numerical library unavailable", icon='ERROR')
+            # Blender labels do not wrap automatically.
+            import textwrap
+            for line in textwrap.wrap(weighttransfer.load_error or "Unknown loading error", 65):
+                box.label(text=line)
             return
 
         active_obj = context.object
@@ -656,53 +684,27 @@ class SmoothLimit(bpy.types.Operator):
     
     @classmethod
     def poll(cls, context):
+        if not weighttransfer.available(): return False
         if not context.active_object: return False
         if context.mode != 'OBJECT' and context.mode != 'PAINT_WEIGHT': return False
         if context.active_object.type != 'MESH': return False
         
         return True
     
+    @numerical_operator
     def execute(self, context):
         scene_settings = context.scene.robust_weight_transfer_settings
         obj = context.active_object
         is_deform = [util.is_vertex_group_deform_bone(obj, g.name) for g in obj.vertex_groups]
         W = util.get_groups_arr(obj, is_deform)
-        adj_mat = util.get_mesh_adjacency_matrix_sparse(obj.data, True)
-        mask = limit_mask(W, adj_mat, limit_num=scene_settings.num_limit_groups)
+        edges = util.get_mesh_edges(obj.data)
+        mask = limit_mask(W, edges, limit_num=scene_settings.num_limit_groups)
         W = (1 - mask) * W
         util.write_weights(obj, W[:, is_deform], [group.name for i, group in enumerate(obj.vertex_groups) if is_deform[i]], 0.0001)
         if scene_settings.smooth_limit_debug:
             limited = np.max(mask, axis=1)
             util.write_weights(obj, limited[:, np.newaxis], ['Limited'])
         return {'FINISHED'}
-
-class InstallDependencies(bpy.types.Operator):
-    """Install missing Python dependencies"""
-    bl_idname = "wm.install_rwt_dependencies"
-    bl_label = "Install Dependencies"
-    
-    def execute(self, context):
-        python_exe = sys.executable
-        print(python_exe)
-        try:
-            # create a constraints.txt to constrain the dependency install to the numpy version that blender ships with
-            constraints_path = os.path.join(os.path.dirname(__file__), "constraints.txt")
-            with open(constraints_path, "w") as f:
-                f.write(f"numpy=={np.__version__}\n")
-                f.write(f"robust_laplacian==1.0.0\n") 
-
-            # we do a pip user install under a custom user base path
-            # makes use of existing installed python packages like numpy, still uses pips dependency resolution and keeps it isolated
-            env = os.environ.copy()
-            env["PYTHONUSERBASE"] = libs_path
-            subprocess.check_call([python_exe, "-m", "pip", "install", "--user", *missing_deps, "--break-system-packages", "-c", constraints_path], env=env)
-            self.report({'INFO'}, "Installation successful! Please restart Blender.")
-            global installed_deps
-            installed_deps = True
-            return {'FINISHED'}
-        except subprocess.CalledProcessError as e:
-            self.report({'ERROR'}, f"Installation failed: {str(e)}")
-            return {'CANCELLED'}
 
 class SentFromSpacePanel(bpy.types.Panel):
     """Creates a Panel in the Object properties window"""
@@ -808,58 +810,34 @@ class SentFromSpacePanel(bpy.types.Panel):
         row.operator("wm.open_github", text="GitHub")
     
 
+CLASSES = (
+    ObjectSettingsGroup, SceneSettingsGroup, RobustWeightTransfer,
+    RobustWeightTransferPanel, SettingsPanel, VertexMappingPanel,
+    LimitGroupsPanel, SmoothingPanel, SelectNonMatched, ResetSceneSettings,
+    UtilitiesPanel, SmoothLimit, Inpaint,
+)
+
+
 def register():
-    # bpy.types.VIEW3D_MT_make_links.append(menu_func)
-    bpy.utils.register_class(RobustWeightTransfer)
-    bpy.utils.register_class(RobustWeightTransferPanel)
-    if missing_deps:
-        bpy.utils.register_class(InstallDependencies)
-    else:
-        bpy.utils.register_class(SettingsPanel)
-        bpy.utils.register_class(VertexMappingPanel)
-        bpy.utils.register_class(LimitGroupsPanel)
-        bpy.utils.register_class(SmoothingPanel)
-        bpy.utils.register_class(ObjectSettingsGroup)
-        bpy.utils.register_class(SceneSettingsGroup)
-        bpy.utils.register_class(SelectNonMatched)
-        bpy.utils.register_class(ResetSceneSettings)
-        bpy.utils.register_class(UtilitiesPanel)
-        bpy.utils.register_class(SmoothLimit)
-        bpy.utils.register_class(Inpaint)
-        bpy.types.Object.robust_weight_transfer_settings = bpy.props.PointerProperty(type=ObjectSettingsGroup)
-        bpy.types.Scene.robust_weight_transfer_settings = bpy.props.PointerProperty(type=SceneSettingsGroup)
-        
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.Object.robust_weight_transfer_settings = bpy.props.PointerProperty(type=ObjectSettingsGroup)
+    bpy.types.Scene.robust_weight_transfer_settings = bpy.props.PointerProperty(type=SceneSettingsGroup)
     if 'VIEW3D_PT_sent_from_space_panel' in dir(bpy.types):
         if SentFromSpacePanel.version > bpy.types.VIEW3D_PT_sent_from_space_panel.version:
             bpy.types.VIEW3D_PT_sent_from_space_panel.unregister()
             SentFromSpacePanel._register()
     else:
         SentFromSpacePanel._register()
-    # bpy.utils.register_class(SentFromSpacePanel)
-    
-    
+
+
 def unregister():
-    # bpy.types.VIEW3D_MT_make_links.remove(menu_func)
-    bpy.utils.unregister_class(RobustWeightTransfer)
-    bpy.utils.unregister_class(RobustWeightTransferPanel)
-    if missing_deps:
-        bpy.utils.unregister_class(InstallDependencies)
-    else:
-        bpy.utils.unregister_class(SettingsPanel)
-        bpy.utils.unregister_class(VertexMappingPanel)
-        bpy.utils.unregister_class(LimitGroupsPanel)
-        bpy.utils.unregister_class(SmoothingPanel)
-        bpy.utils.unregister_class(ObjectSettingsGroup)
-        bpy.utils.unregister_class(SceneSettingsGroup)
-        bpy.utils.unregister_class(SelectNonMatched)
-        bpy.utils.unregister_class(ResetSceneSettings)
-        bpy.utils.unregister_class(UtilitiesPanel)
-        bpy.utils.unregister_class(SmoothLimit)
-        bpy.utils.unregister_class(Inpaint)
-        del bpy.types.Object.robust_weight_transfer_settings
-        del bpy.types.Scene.robust_weight_transfer_settings
+    del bpy.types.Object.robust_weight_transfer_settings
+    del bpy.types.Scene.robust_weight_transfer_settings
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)
     SentFromSpacePanel._unregister()
-    
+
 
 if __name__ == "__main__":
     register()
